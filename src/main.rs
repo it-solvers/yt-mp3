@@ -926,6 +926,10 @@ impl App {
     fn start(&mut self, path: PathBuf) -> Result<(), String> {
         self.new_files.remove(&path);
         self.playing = None;
+        // MIDI를 이어서 듣지 않으면 크기가 큰 음색은 놓아주기
+        if !midi::is_midi(&path) {
+            midi::release_soundfont();
+        }
         let playing = start_playing(path)?;
         playing.player.set_volume(self.volume);
         self.playing = Some(playing);
@@ -3058,7 +3062,7 @@ fn can_play(path: &Path) -> bool {
     if is_video(path) {
         return true;
     }
-    if has_extension(path, "mid") || has_extension(path, "midi") {
+    if midi::is_midi(path) {
         return midi::can_read(path);
     }
     File::open(path).is_ok_and(|file| Decoder::try_from(file).is_ok())
@@ -3072,7 +3076,7 @@ fn start_playing(path: PathBuf) -> Result<Playing, String> {
     };
 
     // MIDI는 소리를 만들어 가며 재생하고, 나머지는 파일의 소리를 풀어서 재생
-    if has_extension(&path, "mid") || has_extension(&path, "midi") {
+    if midi::is_midi(&path) {
         let source = midi::MidiSource::open(&path).map_err(cannot_play)?;
         return play_source(path, source);
     }

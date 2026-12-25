@@ -7,7 +7,7 @@ use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, Synthesize
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 // 함께 설치하는 음색 파일의 이름
@@ -19,6 +19,12 @@ const FRAMES: usize = 512;
 const TAIL: f64 = 2.0;
 // 이동할 때 연주를 따라가는 배속
 const SEEK_SPEED: f64 = 50.0;
+
+// 확장자가 MIDI 파일인지
+pub fn is_midi(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+}
 
 pub struct MidiSource {
     sequencer: MidiFileSequencer,
@@ -134,10 +140,17 @@ impl Source for MidiSource {
     }
 }
 
-// 음색 파일은 크기가 커서 처음 한 번만 읽고 보관
+// 음색 파일은 크기가 커서, 읽은 것을 MIDI를 듣는 동안 보관
+static FONT: Mutex<Option<Arc<SoundFont>>> = Mutex::new(None);
+
+// 보관한 음색을 놓아주기. 연주 중인 MidiSource가 있으면 그것까지 버려질 때 메모리가 비워짐
+pub fn release_soundfont() {
+    *FONT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 fn soundfont() -> Result<Arc<SoundFont>, String> {
-    static FONT: OnceLock<Arc<SoundFont>> = OnceLock::new();
-    if let Some(font) = FONT.get() {
+    let mut kept = FONT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(font) = kept.as_ref() {
         return Ok(font.clone());
     }
 
@@ -149,7 +162,7 @@ fn soundfont() -> Result<Arc<SoundFont>, String> {
     })?;
     let file = File::open(path).map_err(|e| e.to_string())?;
     let font = SoundFont::new(&mut BufReader::new(file)).map_err(|e| e.to_string())?;
-    Ok(FONT.get_or_init(|| Arc::new(font)).clone())
+    Ok(kept.insert(Arc::new(font)).clone())
 }
 
 // 음색 파일의 위치. 없으면 None
