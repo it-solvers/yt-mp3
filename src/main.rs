@@ -418,6 +418,8 @@ struct Job {
 // 다운로드 thread가 화면에 보내는 소식
 enum Update {
     Progress(f32),
+    // 서버 주소를 찾지 못해 다시 시도하는 중. 값은 이번이 몇 번째 실행인지
+    Retrying(u32),
     // 다 받은 뒤 ffmpeg로 처리하는 중
     Processing,
     // 성공하면 받은 파일들의 경로
@@ -2000,6 +2002,13 @@ impl App {
                     job.progress = Some(progress);
                     self.status = tr!("다운로드 중...", "Downloading...");
                 }
+                Ok(Update::Retrying(attempt)) => {
+                    job.progress = None;
+                    self.status = tr!(
+                        "서버에 다시 연결하는 중... ({attempt}/{DNS_ATTEMPTS})",
+                        "Reconnecting to the server... ({attempt}/{DNS_ATTEMPTS})"
+                    );
+                }
                 Ok(Update::Processing) => {
                     job.progress = None;
                     self.status = match job.format {
@@ -2208,20 +2217,28 @@ fn download(
     format: Format,
     on_update: impl Fn(Update),
 ) -> Result<Saved, String> {
-    retry_dns_errors(DNS_RETRY_WAIT, || {
-        run_yt_dlp(url, folder, format, &on_update)
-    })
+    retry_dns_errors(
+        DNS_RETRY_WAIT,
+        |attempt| on_update(Update::Retrying(attempt)),
+        || run_yt_dlp(url, folder, format, &on_update),
+    )
 }
 
 // 서버 주소 찾기(DNS)에 실패한 동안은 정해진 횟수까지 다시 실행.
-// 다른 오류는 다시 해도 같으므로 바로 알려줌
+// 다른 오류는 다시 해도 같으므로 바로 알려줌.
+// 다시 시도할 때마다 몇 번째 실행인지 on_retry로 알려줌
 fn retry_dns_errors<T>(
     wait: Duration,
+    on_retry: impl Fn(u32),
     mut run: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
-    for _ in 1..DNS_ATTEMPTS {
+    for attempt in 1..DNS_ATTEMPTS {
         match run() {
-            Err(reason) if is_dns_error(&reason) => thread::sleep(wait),
+            Err(reason) if is_dns_error(&reason) => {
+                // 기다리는 동안에도 보이도록 먼저 알려주기
+                on_retry(attempt + 1);
+                thread::sleep(wait);
+            }
             result => return result,
         }
     }
@@ -3295,10 +3312,17 @@ mod tests {
         // 차례대로 돌려줄 결과를 주고, 마지막 결과와 실행 횟수 확인
         let run = |results: &[Result<(), &str>]| {
             let mut count = 0;
-            let result = retry_dns_errors(Duration::ZERO, || {
-                count += 1;
-                results[(count - 1).min(results.len() - 1)].map_err(str::to_string)
-            });
+            let retries = std::cell::RefCell::new(Vec::new());
+            let result = retry_dns_errors(
+                Duration::ZERO,
+                |attempt| retries.borrow_mut().push(attempt),
+                || {
+                    count += 1;
+                    results[(count - 1).min(results.len() - 1)].map_err(str::to_string)
+                },
+            );
+            // 다시 실행할 때마다 2번째부터 차례대로 알려줘야 함
+            assert!(retries.into_inner().into_iter().eq(2..=count as u32));
             (result.is_ok(), count)
         };
         let dns = Err("ERROR: curl: (6) Could not resolve host: www.tiktok.com");
