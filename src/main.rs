@@ -331,8 +331,8 @@ struct App {
     status: String,
     // 결과나 오류를 알리는 알림이 떠 있으면 Some
     toast: Option<Toast>,
-    // 다운로드 실패 팝업이 열려 있는지
-    showing_failure: bool,
+    // 다운로드 실패 팝업에 보여줄 안내. 없으면 팝업을 닫아둠
+    failure: Option<String>,
     // 고른 화면 색
     colors: theme::Choice,
     // 색상 선택 팝업이 열려 있는지
@@ -480,7 +480,7 @@ impl App {
             // 보여줄 안내가 생기기 전까지는 비워 두기
             status: String::new(),
             toast: None,
-            showing_failure: false,
+            failure: None,
             colors: theme::Choice {
                 preset: saved("color_preset")
                     .and_then(|v| v.parse().ok())
@@ -734,18 +734,15 @@ impl App {
 
     // 다운로드 실패 팝업
     fn failure_dialog(&mut self, ui: &mut egui::Ui) {
-        if !self.showing_failure {
+        let Some(message) = &self.failure else {
             return;
-        }
+        };
         let title = tr!("다운로드에 실패했어요", "Download failed");
         let body = |ui: &mut egui::Ui| {
-            ui.label(tr!(
-                "이 주소의 콘텐츠는 저장할 수 없어요",
-                "The content at this address cannot be saved",
-            ));
+            ui.label(message);
         };
         if dialog(ui, "failure", &title, body, |_| {}) {
-            self.showing_failure = false;
+            self.failure = None;
         }
     }
 
@@ -2021,7 +2018,7 @@ impl App {
                 Ok(Update::Done(Err(reason))) => {
                     // 원인은 어려운 영어라서 화면에는 보여주지 않고 터미널에만 남기기
                     eprintln!("download failed: {reason}");
-                    self.showing_failure = true;
+                    self.failure = Some(failure_message(&reason));
                     break String::new();
                 }
                 Err(TryRecvError::Empty) => return, // 아직 진행 중
@@ -2189,8 +2186,62 @@ fn format_args(format: Format) -> &'static [&'static str] {
     }
 }
 
-// yt-dlp를 실행해서 저장하기. 진행 상황은 on_update로 알려줌
+// 실패 팝업의 안내. 연결 문제는 다시 하면 될 수 있으므로 따로 알려줌
+fn failure_message(reason: &str) -> String {
+    if is_dns_error(reason) {
+        tr!(
+            "서버 주소를 찾지 못했어요 (인터넷 DNS 문제)\n다시 한번 해보세요",
+            "Couldn't find the server address (internet DNS problem)\nPlease try again",
+        )
+    } else {
+        tr!(
+            "이 주소의 콘텐츠는 저장할 수 없어요",
+            "The content at this address cannot be saved",
+        )
+    }
+}
+
+// 저장하기. 서버 주소를 찾지 못한 경우는 잠시 뒤에 다시 시도
 fn download(
+    url: &str,
+    folder: &Path,
+    format: Format,
+    on_update: impl Fn(Update),
+) -> Result<Saved, String> {
+    retry_dns_errors(DNS_RETRY_WAIT, || {
+        run_yt_dlp(url, folder, format, &on_update)
+    })
+}
+
+// 서버 주소 찾기(DNS)에 실패한 동안은 정해진 횟수까지 다시 실행.
+// 다른 오류는 다시 해도 같으므로 바로 알려줌
+fn retry_dns_errors<T>(
+    wait: Duration,
+    mut run: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    for _ in 1..DNS_ATTEMPTS {
+        match run() {
+            Err(reason) if is_dns_error(&reason) => thread::sleep(wait),
+            result => return result,
+        }
+    }
+    run()
+}
+
+// yt-dlp의 오류가 서버 주소를 찾지 못했다는 내용인지 확인.
+// 사이트에 따라 yt-dlp가 쓰는 통신 방법이 달라 문구도 두 가지
+fn is_dns_error(reason: &str) -> bool {
+    ["Could not resolve host", "Failed to resolve"]
+        .iter()
+        .any(|message| reason.contains(message))
+}
+
+// 처음 실행을 포함한 최대 실행 횟수와, 다시 실행하기 전에 기다리는 시간
+const DNS_ATTEMPTS: u32 = 4;
+const DNS_RETRY_WAIT: Duration = Duration::from_secs(2);
+
+// yt-dlp를 한 번 실행해서 저장하기. 진행 상황은 on_update로 알려줌
+fn run_yt_dlp(
     url: &str,
     folder: &Path,
     format: Format,
@@ -3238,6 +3289,28 @@ fn format_time(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_dns_errors() {
+        // 차례대로 돌려줄 결과를 주고, 마지막 결과와 실행 횟수 확인
+        let run = |results: &[Result<(), &str>]| {
+            let mut count = 0;
+            let result = retry_dns_errors(Duration::ZERO, || {
+                count += 1;
+                results[(count - 1).min(results.len() - 1)].map_err(str::to_string)
+            });
+            (result.is_ok(), count)
+        };
+        let dns = Err("ERROR: curl: (6) Could not resolve host: www.tiktok.com");
+        let other = Err("ERROR: Private video");
+
+        assert_eq!(run(&[Ok(())]), (true, 1));
+        assert_eq!(run(&[dns, dns, Ok(())]), (true, 3));
+        assert_eq!(run(&[dns]), (false, 4));
+        assert_eq!(run(&[other]), (false, 1));
+        assert_eq!(run(&[dns, other]), (false, 2));
+        assert!(is_dns_error("Failed to resolve 'www.youtube.com'"));
+    }
 
     #[test]
     fn parses_progress_lines() {
